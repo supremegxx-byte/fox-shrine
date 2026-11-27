@@ -502,7 +502,7 @@
     <div class="char"><span id="charNow">0</span> / 80</div>
 
     <button class="submit" id="submitWish" type="button">신목에 걸기</button>
-    <p class="sheet-foot">🦊 걸어둔 소원은 이 기기에만 저장돼요 (체험용)</p>
+    <p class="sheet-foot">🦊 걸어둔 소원은 신목에 함께 걸려 모두에게 보여요</p>
   </div>
 </div>
 
@@ -524,7 +524,12 @@
 (function () {
   'use strict';
 
-  var KEY = 'fox-shrine-v1';
+  /* ── Supabase (public anon key only — RLS가 쓰기 범위를 제한합니다) ── */
+  var SB_URL = 'https://hqszabzwukczjcxbdfti.supabase.co';
+  var SB_KEY = 'sb_publishable_dcYAibZOnmzVMAhis8zQeg_kX36tZPf';
+
+  var KEY = 'fox-shrine-v2';      /* 이 기기에만 남는 값: 여우구슬 잔여, 응원한 소원 id */
+  var MAX_ORBS = 5;
 
   var CATS = [
     { k: '재물', e: '💰' },
@@ -532,21 +537,6 @@
     { k: '건강', e: '🌿' },
     { k: '새출발', e: '🌱' },
     { k: '기타', e: '✨' }
-  ];
-
-  var SAMPLE = [
-    { nick: '면접 3일차', cat: '새출발', likes: 38, orbs: 5,
-      text: '이번 주 면접, 떨지 않고 나답게 말할 수 있기를. 새벽까지 준비했으니까 좋은 결과가 있었으면 좋겠어요.' },
-    { nick: '야간 비행', cat: '재물', likes: 27, orbs: 2,
-      text: '묵혀둔 퇴직금이 제대로 들어오고, 실업급여 신청도 한 번에 끝나게 해주세요. 서류가 너무 어려워요.' },
-    { nick: '막내 여우', cat: '건강', likes: 64, orbs: 9,
-      text: '엄마가 아침마다 무릎이 아프다고 하세요. 내년 겨울엔 같이 동네 한 바퀴 산책할 수 있게 해주세요.' },
-    { nick: '창가의 화분', cat: '재물', likes: 51, orbs: 6,
-      text: '통장 숫자가 조금씩 늘고 있어요. 작아도 내 집, 창가에 화분 하나 놓는 게 꿈이에요.' },
-    { nick: '행운 목격자', cat: '기타', likes: 33, orbs: 4,
-      text: '이번 주 로또, 5등이라도 좋으니 당첨되게 해주세요. 진짜 딱 한 번만요 🍀' },
-    { nick: '따뜻한 퇴근길', cat: '기타', likes: 19, orbs: 1,
-      text: '오늘 퇴근길에 갓 나온 붕어빵 먹을 수 있게 해주세요. 그거면 충분해요.' }
   ];
 
   var FOX_LINES = [
@@ -591,6 +581,7 @@
   var msgEmblem = el('msgEmblem');
   var msgMeta = el('msgMeta');
   var msgClose = el('msgClose');
+  var submitBtn = el('submitWish');
 
   var state;
   var selectedCat = '기타';
@@ -599,6 +590,7 @@
   var lastFox = -1;
   var armTimer = null;
   var resetArmed = false;
+  var submitting = false;
 
   /* ── helpers ─────────────────────────── */
   function esc(s) {
@@ -628,61 +620,102 @@
     for (var i = 0; i < CATS.length; i++) if (CATS[i].k === k) return CATS[i].e;
     return '✨';
   }
-  function uid() {
-    return 'w' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  function normCat(k) {
+    for (var i = 0; i < CATS.length; i++) if (CATS[i].k === k) return k;
+    return '기타';
   }
 
-  function freshSamples() {
-    var now = Date.now();
-    var day = startOfToday();
-    var budget = Math.max(5 * 60000, now - day - 2 * 60000);
-    return SAMPLE.map(function (s, i) {
-      return {
-        id: 's' + (i + 1),
-        nick: s.nick,
-        cat: s.cat,
-        text: s.text,
-        likes: s.likes,
-        liked: false,
-        orbs: s.orbs,
-        at: Math.max(day + 60000, now - Math.round(budget * (i + 1) / 7) - 60000)
-      };
+  /* ── Supabase REST ───────────────────── */
+  function apiReq(path, opt) {
+    opt = opt || {};
+    var headers = {
+      'apikey': SB_KEY,
+      'Authorization': 'Bearer ' + SB_KEY,
+      'Accept': 'application/json'
+    };
+    if (opt.body) headers['Content-Type'] = 'application/json';
+    if (opt.prefer) headers['Prefer'] = opt.prefer;
+
+    return fetch(SB_URL + path, {
+      method: opt.method || 'GET',
+      headers: headers,
+      body: opt.body ? JSON.stringify(opt.body) : undefined,
+      cache: 'no-store'
+    }).then(function (res) {
+      return res.text().then(function (txt) {
+        var data = null;
+        if (txt) { try { data = JSON.parse(txt); } catch (e) { data = txt; } }
+        if (!res.ok) {
+          var err = new Error(
+            (data && (data.message || data.hint || data.error_description)) || ('HTTP ' + res.status)
+          );
+          err.status = res.status;
+          throw err;
+        }
+        return data;
+      });
     });
   }
 
-  function load() {
+  function mapRow(r) {
+    var id = String(r.id);
+    return {
+      id: id,
+      nick: String(r.nickname || '익명의 여우친구').slice(0, 12),
+      cat: normCat(r.category),
+      text: String(r.content || '').slice(0, 120),
+      likes: Math.max(0, Number(r.likes) || 0),
+      orbs: Math.max(0, Number(r.beads) || 0),
+      liked: !!state.liked[id],
+      at: Date.parse(r.created_at) || Date.now()
+    };
+  }
+
+  var SELECT = 'select=id,nickname,category,content,likes,beads,created_at';
+  var ORDER = 'order=created_at.desc';
+  var LIMIT = 'limit=50';
+
+  function loadWishes() {
+    state.loading = true;
+    state.loadError = null;
+    renderList();
+    updateStats();
+    return apiReq('/rest/v1/wishes?' + SELECT + '&' + ORDER + '&' + LIMIT)
+      .then(function (rows) {
+        state.wishes = (Array.isArray(rows) ? rows : []).map(mapRow);
+        state.loading = false;
+        renderAll();
+      })
+      .catch(function (err) {
+        state.loading = false;
+        state.loadError = (err && err.message) || 'network';
+        renderAll();
+        toast('신목의 소원을 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요 🦊');
+      });
+  }
+
+  /* ── 이 기기에만 남는 값 ─────────────── */
+  function loadLocal() {
+    var out = { orbs: MAX_ORBS, liked: {} };
     try {
       var raw = localStorage.getItem(KEY);
-      if (!raw) return { orbs: 5, wishes: freshSamples() };
+      if (!raw) return out;
       var d = JSON.parse(raw);
-      if (!d || !Array.isArray(d.wishes) || !d.wishes.length) return { orbs: 5, wishes: freshSamples() };
-      var wishes = d.wishes.filter(function (w) {
-        return w && typeof w.text === 'string' && w.text.trim();
-      }).map(function (w) {
-        var cat = '기타';
-        for (var i = 0; i < CATS.length; i++) if (CATS[i].k === w.cat) cat = w.cat;
-        return {
-          id: String(w.id || uid()),
-          nick: String(w.nick || '익명의 여우친구').slice(0, 12),
-          cat: cat,
-          text: String(w.text).slice(0, 120),
-          likes: Math.max(0, Number(w.likes) || 0),
-          liked: !!w.liked,
-          orbs: Math.max(0, Number(w.orbs) || 0),
-          at: Number(w.at) || Date.now()
-        };
-      });
-      if (!wishes.length) return { orbs: 5, wishes: freshSamples() };
+      if (!d || typeof d !== 'object') return out;
       var orbs = Number(d.orbs);
-      return { orbs: isFinite(orbs) ? Math.max(0, Math.min(99, Math.floor(orbs))) : 5, wishes: wishes };
+      out.orbs = isFinite(orbs) ? Math.max(0, Math.min(99, Math.floor(orbs))) : MAX_ORBS;
+      if (d.liked && typeof d.liked === 'object') {
+        for (var k in d.liked) if (d.liked[k]) out.liked[k] = 1;
+      }
+      return out;
     } catch (e) {
-      return { orbs: 5, wishes: freshSamples() };
+      return out;
     }
   }
 
-  function save() {
+  function saveLocal() {
     try {
-      localStorage.setItem(KEY, JSON.stringify({ orbs: state.orbs, wishes: state.wishes }));
+      localStorage.setItem(KEY, JSON.stringify({ orbs: state.orbs, liked: state.liked }));
     } catch (e) { /* 저장이 막힌 환경에서도 화면은 동작 */ }
   }
 
@@ -714,6 +747,23 @@
   }
 
   function renderList() {
+    if (state.loading) {
+      listEl.innerHTML = '' +
+        '<div class="empty">' +
+          '<div class="empty-fox" aria-hidden="true">🦊</div>' +
+          '<p>신목에 걸린 소원을 불러오고 있어요…</p>' +
+        '</div>';
+      return;
+    }
+    if (state.loadError) {
+      listEl.innerHTML = '' +
+        '<div class="empty">' +
+          '<div class="empty-fox" aria-hidden="true">🌙</div>' +
+          '<p>소원 목록을 불러오지 못했어요.<br>연결을 확인하고 다시 시도해 주세요.</p>' +
+          '<button type="button" data-act="retry">다시 불러오기</button>' +
+        '</div>';
+      return;
+    }
     var list = state.wishes.filter(function (w) {
       return state.filter === '전체' || w.cat === state.filter;
     });
@@ -821,7 +871,15 @@
     openLayer(sheet);
   }
 
+  function setSubmitBusy(busy) {
+    submitting = busy;
+    if (!submitBtn) return;
+    submitBtn.disabled = busy;
+    submitBtn.textContent = busy ? '신목에 거는 중…' : '신목에 걸기';
+  }
+
   function submitWish() {
+    if (submitting) return;
     var text = wishInput.value.trim();
     if (!text) {
       wishInput.classList.remove('shake');
@@ -832,52 +890,83 @@
       return;
     }
     var nick = nickInput.value.trim().slice(0, 10) || '익명의 여우친구';
-    state.wishes.unshift({
-      id: uid(),
-      nick: nick,
-      cat: selectedCat,
-      text: text.slice(0, 80),
-      likes: 0,
-      liked: false,
-      orbs: 0,
-      at: Date.now()
+    var cat = selectedCat;
+
+    setSubmitBusy(true);
+    apiReq('/rest/v1/wishes', {
+      method: 'POST',
+      prefer: 'return=representation',
+      body: [{ nickname: nick, category: cat, content: text.slice(0, 80) }]
+    }).then(function (rows) {
+      var w = mapRow((Array.isArray(rows) ? rows[0] : rows) || {});
+      state.wishes.unshift(w);
+      state.filter = '전체';
+      renderAll();
+
+      wishInput.value = '';
+      nickInput.value = '';
+      charNow.textContent = '0';
+      selectedCat = '기타';
+
+      closeLayer(sheet);
+      toast('소원패를 신목에 걸었어요. 여우가 밤새 들어드릴게요 🦊');
+      window.setTimeout(function () {
+        var target = el('listSection');
+        if (target && target.scrollIntoView) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 320);
+    }).catch(function () {
+      toast('소원을 신목에 걸지 못했어요. 연결을 확인하고 다시 시도해 주세요 🦊');
+    }).then(function () {
+      setSubmitBusy(false);
     });
-    state.filter = '전체';
-    save();
-    renderAll();
-
-    wishInput.value = '';
-    nickInput.value = '';
-    charNow.textContent = '0';
-    selectedCat = '기타';
-
-    closeLayer(sheet);
-    toast('소원패를 신목에 걸었어요. 여우가 밤새 들어드릴게요 🦊');
-    window.setTimeout(function () {
-      var target = el('listSection');
-      if (target && target.scrollIntoView) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }, 320);
   }
 
   /* ── interactions ────────────────────── */
+  function setNum(btn, n) {
+    var num = btn.querySelector('b');
+    if (num) { num.textContent = n; bump(num); }
+  }
+
+  function floatHeart(btn) {
+    var h = document.createElement('span');
+    h.className = 'float-heart';
+    h.setAttribute('aria-hidden', 'true');
+    h.textContent = '💛';
+    btn.appendChild(h);
+    window.setTimeout(function () { if (h.parentNode) h.parentNode.removeChild(h); }, 950);
+  }
+
   function onLike(id, btn) {
     var w = findWish(id);
     if (!w) return;
-    w.liked = !w.liked;
-    w.likes = Math.max(0, w.likes + (w.liked ? 1 : -1));
-    save();
-    btn.classList.toggle('on', w.liked);
-    btn.setAttribute('aria-pressed', w.liked ? 'true' : 'false');
-    var num = btn.querySelector('b');
-    if (num) { num.textContent = w.likes; bump(num); }
     if (w.liked) {
-      var h = document.createElement('span');
-      h.className = 'float-heart';
-      h.setAttribute('aria-hidden', 'true');
-      h.textContent = '💛';
-      btn.appendChild(h);
-      window.setTimeout(function () { if (h.parentNode) h.parentNode.removeChild(h); }, 950);
+      toast('이미 마음을 보냈어요. 고마워요 💛');
+      return;
     }
+    var before = w.likes;
+    w.liked = true;
+    state.liked[id] = 1;
+    saveLocal();
+    btn.classList.add('on');
+    btn.setAttribute('aria-pressed', 'true');
+    w.likes = before + 1;
+    setNum(btn, w.likes);
+    floatHeart(btn);
+
+    apiReq('/rest/v1/rpc/increment_wish_likes', { method: 'POST', body: { wish_id: id } })
+      .then(function (n) {
+        if (typeof n === 'number' && isFinite(n)) { w.likes = n; setNum(btn, n); }
+      })
+      .catch(function () {
+        w.likes = before;
+        w.liked = false;
+        delete state.liked[id];
+        saveLocal();
+        btn.classList.remove('on');
+        btn.setAttribute('aria-pressed', 'false');
+        setNum(btn, before);
+        toast('응원을 보내지 못했어요. 잠시 뒤 다시 시도해 주세요 🦊');
+      });
   }
 
   function foxLine() {
@@ -893,22 +982,24 @@
     if (state.orbs <= 0) {
       showMessage({
         label: '여우구슬이 다 떨어졌어요',
-        msg: '체험용으로 드린 구슬 5개를 모두 나눠줬어요. 실제 여우 신당에서는 소원을 돌보며 구슬을 모을 수 있어요.',
+        msg: '이 기기에서 드린 구슬 ' + MAX_ORBS + '개를 모두 나눠줬어요. 실제 여우 신당에서는 소원을 돌보며 구슬을 모을 수 있어요.',
         meta: ['남은 여우구슬 · 0개'],
         emblem: '🦊',
         btn: '알겠어요'
       });
       return;
     }
+
+    var orbsBefore = state.orbs;
+    var beadsBefore = w.orbs;
     state.orbs--;
     w.orbs++;
-    save();
-
+    saveLocal();
+    updateStats();
+    bump(orbEl);
     var card = btn.closest ? btn.closest('.wish') : null;
     var mini = card ? card.querySelector('.orb-mini') : null;
     if (mini) mini.textContent = '🔮 ' + w.orbs;
-    updateStats();
-    bump(orbEl);
     bump(mini);
 
     showMessage({
@@ -918,6 +1009,22 @@
       emblem: '🔮',
       btn: '고마워요 🦊'
     });
+
+    apiReq('/rest/v1/rpc/increment_wish_beads', { method: 'POST', body: { wish_id: id } })
+      .then(function (n) {
+        if (typeof n === 'number' && isFinite(n)) {
+          w.orbs = n;
+          if (mini) mini.textContent = '🔮 ' + n;
+        }
+      })
+      .catch(function () {
+        state.orbs = orbsBefore;
+        w.orbs = beadsBefore;
+        saveLocal();
+        updateStats();
+        if (mini) mini.textContent = '🔮 ' + beadsBefore;
+        toast('여우구슬을 전하지 못했어요. 잠시 뒤 다시 시도해 주세요 🦊');
+      });
   }
 
   function showMessage(opt) {
@@ -988,7 +1095,7 @@
     charNow.textContent = String(wishInput.value.length);
   });
 
-  el('submitWish').addEventListener('click', submitWish);
+  submitBtn.addEventListener('click', submitWish);
 
   filterEl.addEventListener('click', function (e) {
     var b = e.target.closest('[data-filter]');
@@ -1004,6 +1111,7 @@
     if (!b) return;
     var act = b.getAttribute('data-act');
     if (act === 'open-wish') { openWishSheet(); return; }
+    if (act === 'retry') { loadWishes(); return; }
     var card = b.closest('.wish');
     if (!card) return;
     var id = card.getAttribute('data-id');
@@ -1016,7 +1124,12 @@
   });
 
   window.addEventListener('storage', function (e) {
-    if (e.key === KEY) { state = load(); renderAll(); }
+    if (e.key !== KEY) return;
+    var local = loadLocal();
+    state.orbs = local.orbs;
+    state.liked = local.liked;
+    state.wishes.forEach(function (w) { w.liked = !!state.liked[w.id]; });
+    renderAll();
   });
 
   var resetBtn = el('resetDemo');
@@ -1029,27 +1142,38 @@
       armTimer = window.setTimeout(function () {
         resetArmed = false;
         resetBtn.classList.remove('armed');
-        resetBtn.textContent = '체험용 데이터 초기화';
+        resetBtn.textContent = '내 체험 데이터 초기화';
       }, 3500);
       return;
     }
     window.clearTimeout(armTimer);
     resetArmed = false;
     resetBtn.classList.remove('armed');
-    resetBtn.textContent = '체험용 데이터 초기화';
+    resetBtn.textContent = '내 체험 데이터 초기화';
     try { localStorage.removeItem(KEY); } catch (err) {}
-    state = { orbs: 5, wishes: freshSamples(), filter: '전체' };
-    save();
+    var local = loadLocal();
+    state.orbs = local.orbs;
+    state.liked = local.liked;
+    saveLocal();
     renderAll();
-    toast('처음 상태로 돌아갔어요 🦊');
+    toast('내 체험 기록을 새로 시작했어요 🦊');
+    loadWishes();
   });
 
   /* ── boot ────────────────────────────── */
-  state = load();
-  state.filter = '전체';
+  var local = loadLocal();
+  state = {
+    orbs: local.orbs,
+    liked: local.liked,
+    wishes: [],
+    filter: '전체',
+    loading: true,
+    loadError: null
+  };
   renderCatOptions();
   setEyebrow();
   renderAll();
+  loadWishes();
 })();
 </script>
 </body>
